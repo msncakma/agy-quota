@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""
+Antigravity Quota & Usage Monitor (Ultra-Low Latency CLI)
+Sorgulama hızı: ~300-500ms (Paralel Google Companion API) / ~2ms (Önbellek)
+Varsayılan hesap: aktif Antigravity hesabı
+"""
+
+import sys
+import os
+import time
+import json
+import argparse
+import urllib.request
+import urllib.parse
+import datetime
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+
+ANTIGRAVITY_DIR = Path.home() / ".antigravity_tools"
+ACCOUNTS_DIR = ANTIGRAVITY_DIR / "accounts"
+OAUTH_CONFIG_PATH = ANTIGRAVITY_DIR / "oauth.json"
+def load_oauth_credentials():
+    cid = os.environ.get("AGY_OAUTH_CLIENT_ID")
+    csec = os.environ.get("AGY_OAUTH_CLIENT_SECRET")
+    if cid and csec:
+        return cid, csec
+    if OAUTH_CONFIG_PATH.exists():
+        try:
+            cfg = json.loads(OAUTH_CONFIG_PATH.read_text(encoding="utf-8"))
+            cid = cid or cfg.get("client_id")
+            csec = csec or cfg.get("client_secret")
+        except Exception:
+            pass
+    return cid, csec
+API_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com/v1internal"
+
+# ANSI Renkleri
+CYAN = "\033[36m"
+BOLD = "\033[1m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+MAGENTA = "\033[35m"
+DIM = "\033[2m"
+RESET = "\033[0m"
+
+def color_bar(pct, width=14):
+    pct = max(0.0, min(100.0, pct))
+    filled = int(round((pct / 100.0) * width))
+    empty = width - filled
+    if pct >= 50:
+        c = GREEN
+    elif pct >= 20:
+        c = YELLOW
+    else:
+        c = RED
+    bar = f"{c}{'█' * filled}{DIM}{'░' * empty}{RESET}"
+    return f"{bar} {c}{pct:5.1f}%{RESET}"
+
+def format_relative_time(iso_str):
+    if not iso_str:
+        return f"{DIM}Bilinmiyor{RESET}"
+    try:
+        clean = iso_str.replace("Z", "+00:00")
+        target = datetime.datetime.fromisoformat(clean)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        diff = target - now
+        total_seconds = int(diff.total_seconds())
+        if total_seconds <= 0:
+            return f"{GREEN}Sıfırlandı / Hazır{RESET}"
+        days = total_seconds // 86400
+        hours = (total_seconds % 86400) // 3600
+        minutes = (total_seconds % 3600) // 60
+        parts = []
+        if days > 0:
+            parts.append(f"{days}g")
+        if hours > 0:
+            parts.append(f"{hours}sa")
+        if minutes > 0 or not parts:
+            parts.append(f"{minutes}dk")
+        return f"{' '.join(parts)} sonra"
+    except Exception:
+        return iso_str
+
+def list_accounts():
+    accounts = []
+    # accounts.json sırasına göre oku
+    meta_path = ANTIGRAVITY_DIR / "accounts.json"
+    if meta_path.exists():
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            for acc in meta.get("accounts", []):
+                acc_id = acc.get("id")
+                acc_file = ACCOUNTS_DIR / f"{acc_id}.json"
+                if acc_file.exists():
+                    try:
+                        with open(acc_file, "r", encoding="utf-8") as f_acc:
+                            data = json.load(f_acc)
+                        accounts.append((acc_file, data))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    if not accounts and ACCOUNTS_DIR.exists():
+        for p in sorted(ACCOUNTS_DIR.glob("*.json")):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                accounts.append((p, data))
+            except Exception:
+                continue
+    return accounts
+
+def find_target_account(query=None):
+    accounts = list_accounts()
+    if not accounts:
+        return None, None
+
+    # Argüman verilmemişse o an aktif olan hesabı bul
+    if not query:
+        meta_path = ANTIGRAVITY_DIR / "accounts.json"
+        if meta_path.exists():
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                active_id = meta.get("current_agy_account_id") or meta.get("current_account_id")
+                if active_id:
+                    for p, data in accounts:
+                        if data.get("id") == active_id:
+                            return p, data
+            except Exception:
+                pass
+        return accounts[0]
+
+    # Sayı girilmişse index kontrolü (1-indexed)
+    if str(query).isdigit():
+        idx = int(query) - 1
+        if 0 <= idx < len(accounts):
+            return accounts[idx]
+
+    # Email veya isim eşleşmesi
+    q = str(query).lower()
+    for p, data in accounts:
+        if q in data.get("email", "").lower() or q in data.get("name", "").lower():
+            return p, data
+    # Bulunamazsa ilk hesabı dön
+    return accounts[0]
+
+def refresh_oauth_token(acc_file, acc_data):
+    token_obj = acc_data.get("token", {})
+    refresh_tok = token_obj.get("refresh_token")
+    if not refresh_tok:
+        raise ValueError("Refresh token bulunamadı.")
+    client_id, client_secret = load_oauth_credentials()
+    if not client_id or not client_secret:
+        raise ValueError("OAuth client_id/client_secret bulunamadı (~/.antigravity_tools/oauth.json veya AGY_OAUTH_CLIENT_ID/SECRET).")
+    body = urllib.parse.urlencode({
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_tok,
+        "grant_type": "refresh_token"
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"}
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+
+    new_access_token = res["access_token"]
+    expires_in = res.get("expires_in", 3599)
+    now = int(time.time())
+    token_obj["access_token"] = new_access_token
+    token_obj["expiry_timestamp"] = now + expires_in
+    token_obj["expires_in"] = expires_in
+    acc_data["token"] = token_obj
+
+    try:
+        tmp = acc_file.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(acc_data, f, indent=2, ensure_ascii=False)
+        tmp.replace(acc_file)
+    except Exception:
+        pass
+    return new_access_token
+
+def fetch_live_quota(acc_file, acc_data):
+    token_obj = acc_data.get("token", {})
+    access_token = token_obj.get("access_token")
+    expiry = token_obj.get("expiry_timestamp", 0)
+
+    if not access_token or time.time() >= expiry - 60:
+        access_token = refresh_oauth_token(acc_file, acc_data)
+
+    def do_req(url, body):
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+            "User-Agent": "antigravity/hub/1.0.0"
+        }
+        req = urllib.request.Request(url, data=body, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                new_token = refresh_oauth_token(acc_file, acc_data)
+                headers["Authorization"] = f"Bearer {new_token}"
+                req = urllib.request.Request(url, data=body, headers=headers)
+                with urllib.request.urlopen(req, timeout=6) as r2:
+                    return json.loads(r2.read().decode("utf-8"))
+            raise
+
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f1 = ex.submit(do_req, f"{API_ENDPOINT}:retrieveUserQuotaSummary", b'{"project": "aicode-consumers"}')
+        f2 = ex.submit(do_req, f"{API_ENDPOINT}:fetchAvailableModels", b'{}')
+        quota_summary = f1.result()
+        avail_models = f2.result()
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+
+    # Yerel önbelleğe kaydet
+    try:
+        quota_cache = acc_data.setdefault("quota", {})
+        quota_cache["last_updated"] = int(time.time())
+        if "groups" in quota_summary:
+            converted_groups = []
+            for g in quota_summary["groups"]:
+                converted_groups.append({
+                    "display_name": g.get("displayName") or g.get("display_name", ""),
+                    "description": g.get("description", ""),
+                    "buckets": [
+                        {
+                            "bucket_id": b.get("bucketId") or b.get("bucket_id", ""),
+                            "display_name": b.get("displayName") or b.get("display_name", ""),
+                            "window": b.get("window", ""),
+                            "reset_time": b.get("resetTime") or b.get("reset_time", ""),
+                            "description": b.get("description", ""),
+                            "remaining_fraction": b.get("remainingFraction") if b.get("remainingFraction") is not None else b.get("remaining_fraction", 0.0)
+                        }
+                        for b in g.get("buckets", [])
+                    ]
+                })
+            quota_cache["quota_groups"] = converted_groups
+        
+        # Modelleri güncelle
+        fresh_models_list = []
+        for mid, mdata in avail_models.get("models", {}).items():
+            qinfo = mdata.get("quotaInfo")
+            if qinfo:
+                pct = int(round(qinfo.get("remainingFraction", 0) * 100))
+                fresh_models_list.append({
+                    "name": mid,
+                    "display_name": mdata.get("displayName", mid),
+                    "percentage": pct,
+                    "reset_time": qinfo.get("resetTime") or ""
+                })
+        if fresh_models_list:
+            quota_cache["models"] = fresh_models_list
+
+        tmp = acc_file.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(acc_data, f, indent=2, ensure_ascii=False)
+        tmp.replace(acc_file)
+    except Exception:
+        pass
+
+    return quota_summary, avail_models, elapsed_ms
+
+def format_account_output(acc_data, qs, am, elapsed_ms, cached=False):
+    email = acc_data.get("email", "Bilinmiyor")
+    name = acc_data.get("name", "")
+    tier = acc_data.get("quota", {}).get("subscription_tier", "PRO")
+
+    lines = []
+    lines.append(f"{BOLD}{CYAN}┌────────────────────────────────────────────────────────────────────────┐{RESET}")
+    alias_str = f" ({name})" if name else ""
+    lines.append(f"{BOLD}{CYAN}│{RESET}  {BOLD}Antigravity Quota{RESET} • {GREEN}{email}{RESET}{alias_str} [{YELLOW}{tier}{RESET}]")
+    lines.append(f"{BOLD}{CYAN}└────────────────────────────────────────────────────────────────────────┘{RESET}")
+    lines.append("")
+
+    # 1. Grup Kotaları (Gemini Models, Claude & GPT models vb.)
+    has_gemini_group = False
+    for g in qs.get("groups", []):
+        display_name = g.get("displayName") or g.get("display_name", "Grup Kotası")
+        if "gemini" in display_name.lower():
+            has_gemini_group = True
+        lines.append(f"  {BOLD}[{display_name}]{RESET}")
+        for b in g.get("buckets", []):
+            raw_frac = b.get("remainingFraction")
+            if raw_frac is None:
+                raw_frac = b.get("remaining_fraction", 0)
+            pct = round(float(raw_frac) * 100, 1)
+            b_name = "Haftalık Limit" if b.get("window") == "weekly" else "5 Saatlik Limit"
+            rel = format_relative_time(b.get("resetTime") or b.get("reset_time"))
+            lines.append(f"  • {b_name:<16}: {color_bar(pct, 14)}  ({rel})")
+        lines.append("")
+
+    # 2. Gemini Modelleri (Yalnızca API grup döndürmediyse fallback)
+    models = am.get("models", {})
+    if not has_gemini_group:
+        gemini_key = models.get("gemini-4-hydrogen-sonar") or models.get("gemini-3.8-flash-tiered") or models.get("gemini-3-flash") or {}
+        gemini_quota = gemini_key.get("quotaInfo", {})
+        gem_pct = round(gemini_quota.get("remainingFraction", 0) * 100, 1) if gemini_quota else 0.0
+        gem_rel = format_relative_time(gemini_quota.get("resetTime"))
+
+        lines.append(f"  {BOLD}[Gemini Modelleri]{RESET}")
+        lines.append(f"  • {'5 Saatlik Limit':<16}: {color_bar(gem_pct, 14)}  ({gem_rel})")
+        lines.append("")
+
+    # 3. Model Bazlı Detaylar (Aktif modeller; tab_* iç modelleri hariç)
+    lines.append(f"  {BOLD}[Öne Çıkan Modeller]{RESET}")
+    preferred = [
+        ("gemini-4-hydrogen-sonar", "Gemini 4 Hydrogen Sonar"),
+        ("gemini-3.8-flash-tiered", "Gemini 3.8 Flash Tiered"),
+        ("gemini-3-flash", "Gemini 3 Flash"),
+        ("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite"),
+        ("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"),
+        ("gemini-3.1-flash-image", "Gemini 3.1 Flash Image"),
+        ("gemini-2.5-flash", "Gemini 2.5 Flash"),
+        ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+        ("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"),
+        ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
+    ]
+    shown = set()
+    shown_names = set()
+    for mid, mname in preferred:
+        minfo = models.get(mid, {})
+        qinfo = minfo.get("quotaInfo", {})
+        if qinfo:
+            pct = round(qinfo.get("remainingFraction", 0) * 100, 1)
+            rel = format_relative_time(qinfo.get("resetTime"))
+            lines.append(f"  • {mname:<30}: {color_bar(pct, 8)} ({rel})")
+            shown.add(mid)
+            shown_names.add(mname)
+    # Bilinmeyen/yeni gelen diğer modeller (tab_* hariç)
+    for mid, minfo in sorted(models.items()):
+        if mid in shown or mid.startswith("tab_"):
+            continue
+        qinfo = minfo.get("quotaInfo", {})
+        if qinfo:
+            mname = minfo.get("displayName") or mid
+            if mname in shown_names:
+                mname = mid
+            pct = round(qinfo.get("remainingFraction", 0) * 100, 1)
+            rel = format_relative_time(qinfo.get("resetTime"))
+            lines.append(f"  • {mname:<30}: {color_bar(pct, 8)} ({rel})")
+            shown_names.add(mname)
+    if not shown and not any(not k.startswith("tab_") and v.get("quotaInfo") for k, v in models.items()):
+        lines.append(f"  • {DIM}Model detayı mevcut değil{RESET}")
+    lines.append("")
+
+    mode_str = f"{DIM}Yerel Önbellek (~0 ms){RESET}" if cached else f"{GREEN}Canlı API ({elapsed_ms:.0f} ms){RESET}"
+    lines.append(f"  {DIM}✓ Durum: {mode_str}")
+    return "\n".join(lines)
+
+def run_once(target=None, cached=False, as_json=False):
+    acc_file, acc_data = find_target_account(target)
+    if not acc_file:
+        print(f"{RED}Hata:{RESET} Belirtilen hesap bulunamadı ({target}).", file=sys.stderr)
+        return 1
+
+    if cached:
+        qs = {"groups": acc_data.get("quota", {}).get("quota_groups", [])}
+        am = {"models": {m.get("name"): {"displayName": m.get("display_name", m.get("name")), "quotaInfo": {"remainingFraction": m.get("percentage", 0)/100.0, "resetTime": m.get("reset_time")}} for m in acc_data.get("quota", {}).get("models", [])}}
+        elapsed_ms = 0.5
+    else:
+        try:
+            qs, am, elapsed_ms = fetch_live_quota(acc_file, acc_data)
+        except Exception as e:
+            print(f"{YELLOW}Uyarı: Canlı API sorgusu başarısız oldu ({e}), önbellekten okunuyor...{RESET}", file=sys.stderr)
+            qs = {"groups": acc_data.get("quota", {}).get("quota_groups", [])}
+            am = {"models": {}}
+            elapsed_ms = 0.0
+            cached = True
+
+    if as_json:
+        payload = {
+            "account": acc_data.get("email"),
+            "name": acc_data.get("name"),
+            "cached": cached,
+            "elapsed_ms": elapsed_ms,
+            "groups": qs.get("groups", []),
+            "models": {k: v.get("quotaInfo") for k, v in am.get("models", {}).items() if "quotaInfo" in v}
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(format_account_output(acc_data, qs, am, elapsed_ms, cached=cached))
+    return 0
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Antigravity Quota Takipçisi (Ultra-Low Latency CLI)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Örnek Kullanım:
+  quota                       Aktif hesabın canlı kotasını getirir
+  quota -c                    İnternete çıkmadan anında önbellekten okur (~1ms)
+  quota -a                    Kayıtlı tüm hesapları sırayla sorgular
+  quota 2                     2. sıradaki hesabı sorgular
+  quota <isim>                İsim/email eşleşen hesabı sorgular
+  quota -j                    JSON formatında çıktı verir (Script / Widget entegrasyonu)
+  quota -w 5                  Her 5 saniyede bir canlı günceller
+"""
+    )
+    parser.add_argument("account", nargs="?", default=None, help="Email, alias veya sıra numarası (Varsayılan: Aktif hesap)")
+    parser.add_argument("-c", "--cached", action="store_true", help="Canlı API yerine yerel önbellekten oku (~1ms)")
+    parser.add_argument("-a", "--all", action="store_true", help="Tüm kayıtlı hesapları sorgula")
+    parser.add_argument("-j", "--json", action="store_true", help="JSON formatında çıktı bas")
+    parser.add_argument("-w", "--watch", type=int, nargs="?", const=5, metavar="SEC", help="Belirtilen saniye aralığıyla canlı izle (Varsayılan: 5sn)")
+
+    args = parser.parse_args()
+
+    if args.watch:
+        try:
+            while True:
+                os.system("clear")
+                if args.all:
+                    for p, d in list_accounts():
+                        run_once(d.get("email"), cached=args.cached, as_json=args.json)
+                        print("")
+                else:
+                    run_once(args.account, cached=args.cached, as_json=args.json)
+                time.sleep(args.watch)
+        except KeyboardInterrupt:
+            print("\nİzleme durduruldu.")
+            return 0
+
+    if args.all:
+        accounts = list_accounts()
+        if not accounts:
+            print(f"{RED}Kayıtlı hesap bulunamadı.{RESET}", file=sys.stderr)
+            return 1
+        for p, d in accounts:
+            run_once(d.get("email"), cached=args.cached, as_json=args.json)
+            print("")
+        return 0
+
+    return run_once(args.account, cached=args.cached, as_json=args.json)
+
+if __name__ == "__main__":
+    sys.exit(main())
